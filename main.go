@@ -76,6 +76,8 @@ const (
 	WM_SCAN_HOST     = WM_APP + 12
 	WM_GRID_SEL      = WM_APP + 1
 	WM_GRID_MENU     = WM_APP + 2
+	WM_GRID_HOVER    = WM_APP + 3
+	WM_GRID_DBLCLK   = WM_APP + 4
 	WM_PING_RESULT   = WM_APP + 20
 	WM_PING_DONE     = WM_APP + 21
 	WM_PING_START    = WM_APP + 22
@@ -123,6 +125,9 @@ var (
 
 	// 右键菜单目标
 	menuIP string
+
+	// 网格悬停的格子编号（1..254，-1 表示未悬停）
+	uiHoverIdx = -1
 )
 
 // ---------------------------------------------------------------------------
@@ -174,12 +179,13 @@ func registerMainClass(hInst uintptr) {
 
 func createMainWindow(hInst uintptr) uintptr {
 	title := "主机扫描器 - 网络存活探测"
+	// 高度取 780：默认尺寸下网格 16 行可完整显示（30px 格子，不再裁掉最后两行）
 	h, _, _ := procCreateWindowExW.Call(
 		0,
 		uintptr(unsafe.Pointer(utf16Ptr(mainClass))),
 		uintptr(unsafe.Pointer(utf16Ptr(title))),
 		WS_OVERLAPPEDWINDOW|WS_VISIBLE,
-		uintptr(100), uintptr(100), uintptr(1240), uintptr(700),
+		uintptr(100), uintptr(100), uintptr(1240), uintptr(780),
 		0, 0, hInst, 0,
 	)
 	return h
@@ -233,13 +239,13 @@ func layoutMain(hwnd uintptr) {
 
 	// 主体：左网格 + 右列表
 	y += 24
-	leftW := int32(16*(gridCell+gridGap) + 20)
+	leftW := gridPrefWidth() // 由网格的设计几何推导，避免两处硬编码走偏
 	rightX := leftW + 12
 
 	// 网格标签
 	setFont(createLabel("主机存活网格（1-254）", 12, y, 200, 18, hwnd, 0, false), uiFontSmall)
 	// 图例
-	legend := createLabel("图例: 绿=存活  亮绿=存活+端口  灰=离线  蓝框=选中", 200, y, 380, 18, hwnd, ID_LBL_LEGEND, false)
+	legend := createLabel("图例: 绿=存活  亮绿=存活+端口  灰=离线  蓝框=选中  浅框=悬停", 200, y, 380, 18, hwnd, ID_LBL_LEGEND, false)
 	setFont(legend, uiFontSmall)
 
 	y += 24
@@ -275,15 +281,16 @@ func mainWndProc(hwnd uintptr, msg uint32, w, l uintptr) uintptr {
 		return 0
 	case WM_ERASEBKGND:
 		return 1
+	case WM_PRINTCLIENT:
+		// 把客户区背景画到调用方给的 DC（截图/打印/DWM 合成兜底都走这里）
+		w, h := getClientRect(hwnd)
+		fillRect(uintptr(w), RECT{0, 0, w, h}, brush(cBG))
+		return 0
 	case WM_PAINT:
 		var ps PAINTSTRUCT
 		hdc, _, _ := procBeginPaint.Call(hwnd, uintptr(unsafe.Pointer(&ps)))
 		w, h := getClientRect(hwnd)
-		bg := makeBrush(cBG)
-		var r RECT
-		r.Right, r.Bottom = w, h
-		procFillRect.Call(hdc, uintptr(unsafe.Pointer(&r)), bg)
-		procDeleteObject.Call(bg)
+		fillRect(hdc, RECT{0, 0, w, h}, brush(cBG)) // 复用缓存画刷，不再每帧新建/销毁
 		procEndPaint.Call(hwnd, uintptr(unsafe.Pointer(&ps)))
 		return 0
 	case WM_COMMAND:
@@ -291,11 +298,13 @@ func mainWndProc(hwnd uintptr, msg uint32, w, l uintptr) uintptr {
 	case WM_GRID_SEL:
 		idx := int(w)
 		if idx >= 1 && idx <= 254 {
-			gridMu.Lock()
-			gh := gridData[idx]
-			gridMu.Unlock()
-			updateSelLabel(gh)
+			refreshInfoLabel()
+			gridSyncList(idx) // 选中网格格子的同时高亮右侧列表对应行
 		}
+		return 0
+	case WM_GRID_HOVER:
+		uiHoverIdx = int(int32(w)) // -1 表示鼠标已离开网格
+		refreshInfoLabel()
 		return 0
 	case WM_GRID_MENU:
 		idx := int(w)
@@ -304,6 +313,17 @@ func mainWndProc(hwnd uintptr, msg uint32, w, l uintptr) uintptr {
 			gh := gridData[idx]
 			gridMu.Unlock()
 			showContextMenu(hwnd, gh)
+		}
+		return 0
+	case WM_GRID_DBLCLK:
+		idx := int(w)
+		if idx >= 1 && idx <= 254 {
+			gridMu.Lock()
+			gh := gridData[idx]
+			gridMu.Unlock()
+			if gh.ip != "" {
+				openPingDialog(gh.ip)
+			}
 		}
 		return 0
 	case WM_CONTEXTMENU:
@@ -329,12 +349,7 @@ func mainWndProc(hwnd uintptr, msg uint32, w, l uintptr) uintptr {
 	case WM_SCAN_HOST:
 		// 新增存活主机：仅重绘网格 + 更新计数，列表待扫描结束时统一刷新
 		invalidateRect(hwndGrid, false)
-		if gridSel >= 0 && gridSel <= 255 {
-			gridMu.Lock()
-			gh := gridData[gridSel]
-			gridMu.Unlock()
-			updateSelLabel(gh)
-		}
+		refreshInfoLabel()
 		return 0
 	case WM_SCAN_DONE:
 		finishScan()
@@ -348,9 +363,9 @@ func mainWndProc(hwnd uintptr, msg uint32, w, l uintptr) uintptr {
 		// 注意：CreateWindowEx 期间也会触发 WM_SIZE，此时控件尚未创建完，需判空
 		if hwndGrid != 0 && hwndLv != 0 && hwndProg != 0 {
 			cw, ch := getClientRect(hwnd)
-			leftW := int32(16*(gridCell+gridGap) + 20)
+			leftW := gridPrefWidth()
 			rightX := leftW + 12
-			// 顶部控制区高约 96px（10+36+26+24），网格/列表从 y=120 开始
+			// 顶部控制区高约 120px（10+36+26+24+24），网格/列表从 y=120 开始
 			bodyTop := int32(120)
 			gridH := ch - bodyTop - 34
 			moveWindow(hwndGrid, 12, bodyTop, leftW, gridH)
@@ -365,6 +380,15 @@ func mainWndProc(hwnd uintptr, msg uint32, w, l uintptr) uintptr {
 			listViewSetColumnWidth(hwndLv, 2, int(lvW*58/100))
 		}
 		return 0
+	case WM_GETMINMAXINFO:
+		// 限制窗口最小尺寸：保证网格最多缩到 gridMinCell 也不会裁掉末行、
+		// 右侧列表仍可读（避免用户把窗口拖小后网格被切掉一部分）。
+		// lParam 指向系统填好的 MINMAXINFO，先取出、改一个字段、再写回。
+		var mmi MINMAXINFO
+		procRtlMoveMemory.Call(uintptr(unsafe.Pointer(&mmi)), l, unsafe.Sizeof(mmi))
+		mmi.PtMinTrackSize = POINT{X: 900, Y: 480}
+		procRtlMoveMemory.Call(l, uintptr(unsafe.Pointer(&mmi)), unsafe.Sizeof(mmi))
+		return 0
 	case WM_CLOSE:
 		stopAll()
 		procDestroyWindow.Call(hwnd)
@@ -377,7 +401,67 @@ func mainWndProc(hwnd uintptr, msg uint32, w, l uintptr) uintptr {
 }
 
 func moveWindow(hwnd uintptr, x, y, w, h int32) {
-	user32.NewProc("MoveWindow").Call(hwnd, uintptr(x), uintptr(y), uintptr(w), uintptr(h), 1)
+	procMoveWindow.Call(hwnd, uintptr(x), uintptr(y), uintptr(w), uintptr(h), 1)
+}
+
+// refreshInfoLabel 刷新底部信息条：
+// 鼠标悬停时优先显示悬停主机（前缀「悬停:」），否则显示当前选中主机。
+func refreshInfoLabel() {
+	if hwndSel == 0 {
+		return
+	}
+	idx, prefix := gridSel, ""
+	// 只有网格真正有数据时才显示悬停信息（否则未扫描前鼠标划过会刷出无意义的提示）
+	if gridHasData && uiHoverIdx >= 1 && uiHoverIdx <= 254 {
+		idx, prefix = uiHoverIdx, "悬停: "
+	}
+	if idx < 1 || idx > 254 {
+		setWindowText(hwndSel, "未选中主机")
+		return
+	}
+	gridMu.Lock()
+	gh := gridData[idx]
+	gridMu.Unlock()
+	if gh.ip == "" {
+		setWindowText(hwndSel, prefix+"该地址不在本次扫描范围内")
+		return
+	}
+	setWindowText(hwndSel, prefix+gh.ip+"  "+hostInfoText(gh))
+}
+
+func hostInfoText(gh gridHost) string {
+	switch gh.state {
+	case stAlive, stAliveP:
+		info := fmt.Sprintf("%.1fms", gh.rtt)
+		if len(gh.ports) > 0 {
+			info += "  端口:" + intsToStr(gh.ports)
+		}
+		return info
+	case stDown:
+		return "离线"
+	default:
+		return "未扫描"
+	}
+}
+
+// gridSyncList 选中网格第 idx 格时，同步高亮右侧列表的对应行（同一台主机的两个视图）。
+func gridSyncList(idx int) {
+	if hwndLv == 0 || idx < 1 || idx > 254 {
+		return
+	}
+	gridMu.Lock()
+	ip := gridData[idx].ip
+	gridMu.Unlock()
+	row := -1
+	if ip != "" {
+		for i, v := range sortedAlive() {
+			if v == ip {
+				row = i
+				break
+			}
+		}
+	}
+	listViewSelectRow(hwndLv, row)
 }
 
 func handleCommand(hwnd uintptr, w, l uintptr) uintptr {
@@ -393,28 +477,7 @@ func handleCommand(hwnd uintptr, w, l uintptr) uintptr {
 	return defWindowProc(hwnd, WM_COMMAND, w, l)
 }
 
-func updateSelLabel(gh gridHost) {
-	if hwndSel == 0 {
-		return
-	}
-	if gh.ip == "" {
-		setWindowText(hwndSel, "未选中主机")
-		return
-	}
-	info := ""
-	if gh.state == stAlive || gh.state == stAliveP {
-		info = fmt.Sprintf("%.1fms", gh.rtt)
-		if len(gh.ports) > 0 {
-			info += "  端口:" + intsToStr(gh.ports)
-		}
-	} else if gh.state == stDown {
-		info = "离线"
-	} else {
-		info = "未扫描"
-	}
-	setWindowText(hwndSel, gh.ip+"  "+info)
-}
-
+// intsToStr 把端口列表拼成 "22,80,443" 形式的字符串。
 func intsToStr(a []int) string {
 	s := make([]string, len(a))
 	for i, v := range a {
@@ -603,12 +666,18 @@ func updateScanProgress() {
 	invalidateRect(hwndGrid, false)
 }
 
-func refreshHostList() {
+// sortedAlive 返回按 IP 排序后的存活主机列表（列表控件展示顺序的唯一来源）。
+func sortedAlive() []string {
 	aliveMu.Lock()
 	list := make([]string, len(aliveList))
 	copy(list, aliveList)
 	aliveMu.Unlock()
 	sort.Strings(list)
+	return list
+}
+
+func refreshHostList() {
+	list := sortedAlive()
 
 	listViewDeleteAll(hwndLv)
 	for i, ip := range list {
@@ -618,6 +687,10 @@ func refreshHostList() {
 		listViewInsertRow(hwndLv, i, ip, 0)
 		listViewSetCell(hwndLv, i, 1, fmt.Sprintf("%.1f", gh.rtt))
 		listViewSetCell(hwndLv, i, 2, intsToStr(gh.ports))
+	}
+	// 列表重建后按当前选中项恢复联动高亮
+	if gridSel >= 1 && gridSel <= 254 {
+		gridSyncList(gridSel)
 	}
 }
 

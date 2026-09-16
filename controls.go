@@ -63,6 +63,7 @@ var (
 	cAmber    = color{0xff, 0xb0, 0x20} // 琥珀
 	cHeader   = color{0x2a, 0x35, 0x50} // 标题栏/边框
 	cSel      = color{0x25, 0x31, 0x54} // 选中
+	cHover    = color{0x9f, 0xb0, 0xcc} // 悬停描边（浅灰蓝，与选中的强调蓝区分开）
 
 	colorBG    = COLORREF(cBG)
 	colorPanel = COLORREF(cPanel)
@@ -73,6 +74,76 @@ var (
 func makeBrush(c color) uintptr {
 	h, _, _ := procCreateSolidBrush.Call(uintptr(COLORREF(c)))
 	return h
+}
+
+// 画刷缓存：自绘网格每帧要涂 1000+ 个小矩形，逐次 CreateSolidBrush/DeleteObject
+// 会产生大量 GDI 调用（悬停重绘时明显卡顿）。这里按颜色缓存复用，不再释放。
+var brushCache = map[uint32]uintptr{}
+
+func brush(c color) uintptr {
+	key := COLORREF(c)
+	if h, ok := brushCache[key]; ok {
+		return h
+	}
+	h, _, _ := procCreateSolidBrush.Call(uintptr(key))
+	brushCache[key] = h
+	return h
+}
+
+// ---------------------------------------------------------------------------
+// 矩形绘制 / 双缓冲
+// ---------------------------------------------------------------------------
+
+func fillRect(hdc uintptr, r RECT, br uintptr) {
+	procFillRect.Call(hdc, uintptr(unsafe.Pointer(&r)), br)
+}
+
+// strokeRect 沿矩形边框涂 t 像素粗的实线。
+func strokeRect(hdc uintptr, r RECT, br uintptr, t int32) {
+	if t < 1 {
+		t = 1
+	}
+	fillRect(hdc, RECT{r.Left, r.Top, r.Right, r.Top + t}, br)
+	fillRect(hdc, RECT{r.Left, r.Bottom - t, r.Right, r.Bottom}, br)
+	fillRect(hdc, RECT{r.Left, r.Top + t, r.Left + t, r.Bottom - t}, br)
+	fillRect(hdc, RECT{r.Right - t, r.Top + t, r.Right, r.Bottom - t}, br)
+}
+
+func inflateRect(r RECT, d int32) RECT {
+	return RECT{r.Left - d, r.Top - d, r.Right + d, r.Bottom + d}
+}
+
+// createDoubleBuffer 为 hdc 创建兼容的内存 DC 与位图，用于无闪烁绘制。
+func createDoubleBuffer(hdc uintptr, w, h int32) (memDC, memBmp, oldBmp uintptr) {
+	if w <= 0 || h <= 0 {
+		return 0, 0, 0
+	}
+	memDC, _, _ = procCreateCompatibleDC.Call(hdc)
+	if memDC == 0 {
+		return 0, 0, 0
+	}
+	memBmp, _, _ = procCreateCompatibleBitmap.Call(hdc, uintptr(w), uintptr(h))
+	if memBmp == 0 {
+		procDeleteDC.Call(memDC)
+		return 0, 0, 0
+	}
+	oldBmp, _, _ = procSelectObject.Call(memDC, memBmp)
+	return memDC, memBmp, oldBmp
+}
+
+func destroyDoubleBuffer(memDC, memBmp, oldBmp uintptr) {
+	if memDC == 0 {
+		return
+	}
+	procSelectObject.Call(memDC, oldBmp)
+	if memBmp != 0 {
+		procDeleteObject.Call(memBmp)
+	}
+	procDeleteDC.Call(memDC)
+}
+
+func bitBlt(dst, src uintptr, w, h int32) {
+	procBitBlt.Call(dst, 0, 0, uintptr(w), uintptr(h), src, 0, 0, SRCCOPY)
 }
 
 // ---------------------------------------------------------------------------
@@ -277,6 +348,28 @@ func listViewGetSelected(hwnd uintptr) int {
 	// 从 -1 开始找第一个选中项
 	r, _, _ := procSendMessageW.Call(hwnd, LVM_GETNEXTITEM, ^uintptr(0), LVIS_SELECTED)
 	return int(int32(r))
+}
+
+// listViewSelectRow 选中并聚焦指定行（-1 表示清空选中），必要时滚动到可见。
+func listViewSelectRow(hwnd uintptr, row int) {
+	if hwnd == 0 {
+		return
+	}
+	// 先清掉所有选中项
+	n := listViewCount(hwnd)
+	var item LVITEMW
+	item.Mask = LVIF_STATE
+	item.StateMask = LVIS_SELECTED | LVIS_FOCUSED
+	item.State = 0
+	for i := 0; i < n; i++ {
+		procSendMessageW.Call(hwnd, LVM_SETITEMSTATE, uintptr(i), uintptr(unsafe.Pointer(&item)))
+	}
+	if row < 0 || row >= n {
+		return
+	}
+	item.State = LVIS_SELECTED | LVIS_FOCUSED
+	procSendMessageW.Call(hwnd, LVM_SETITEMSTATE, uintptr(row), uintptr(unsafe.Pointer(&item)))
+	procSendMessageW.Call(hwnd, LVM_ENSUREVISIBLE, uintptr(row), 0)
 }
 
 // ---------------------------------------------------------------------------

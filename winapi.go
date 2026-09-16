@@ -49,6 +49,8 @@ var (
 	procScreenToClient    = user32.NewProc("ScreenToClient")
 	procClientToScreen    = user32.NewProc("ClientToScreen")
 	procIsWindowVisible   = user32.NewProc("IsWindowVisible")
+	procTrackMouseEvent   = user32.NewProc("TrackMouseEvent")
+	procMoveWindow        = user32.NewProc("MoveWindow")
 
 	// 消息发送
 	procSendMessageW = user32.NewProc("SendMessageW")
@@ -80,21 +82,29 @@ var (
 	procFillRect  = user32.NewProc("FillRect")
 
 	// GDI
-	procCreateSolidBrush      = gdi32.NewProc("CreateSolidBrush")
-	procDeleteObject          = gdi32.NewProc("DeleteObject")
-	procSetTextColor          = gdi32.NewProc("SetTextColor")
-	procSetBkMode             = gdi32.NewProc("SetBkMode")
-	procTextOutW              = gdi32.NewProc("TextOutW")
-	procCreateFontW           = gdi32.NewProc("CreateFontW")
-	procSelectObject          = gdi32.NewProc("SelectObject")
-	procSetBkColor            = gdi32.NewProc("SetBkColor")
-	procGetTextExtentPoint32W = gdi32.NewProc("GetTextExtentPoint32W")
+	procCreateSolidBrush       = gdi32.NewProc("CreateSolidBrush")
+	procDeleteObject           = gdi32.NewProc("DeleteObject")
+	procSetTextColor           = gdi32.NewProc("SetTextColor")
+	procSetBkMode              = gdi32.NewProc("SetBkMode")
+	procTextOutW               = gdi32.NewProc("TextOutW")
+	procCreateFontW            = gdi32.NewProc("CreateFontW")
+	procSelectObject           = gdi32.NewProc("SelectObject")
+	procSetBkColor             = gdi32.NewProc("SetBkColor")
+	procGetTextExtentPoint32W  = gdi32.NewProc("GetTextExtentPoint32W")
+	procCreateCompatibleDC     = gdi32.NewProc("CreateCompatibleDC")
+	procCreateCompatibleBitmap = gdi32.NewProc("CreateCompatibleBitmap")
+	procDeleteDC               = gdi32.NewProc("DeleteDC")
+	procBitBlt                 = gdi32.NewProc("BitBlt")
 
 	// shell
 	procShellExecuteW = shell32.NewProc("ShellExecuteW")
 
 	// comctl32
 	procInitCommonControlsEx = comctl32.NewProc("InitCommonControlsEx")
+
+	// 内存搬运：用于对消息参数指向的内存做"就地改写"，
+	// 避免 uintptr → unsafe.Pointer 的逆向转换（go vet 的 possible misuse 告警）。
+	procRtlMoveMemory = kernel32.NewProc("RtlMoveMemory")
 )
 
 // ---------------------------------------------------------------------------
@@ -123,18 +133,29 @@ const (
 	WM_PAINT         = 0x000F
 	WM_CREATE        = 0x0001
 	WM_LBUTTONDOWN   = 0x0201
+	WM_LBUTTONUP     = 0x0202
+	WM_LBUTTONDBLCLK = 0x0203
 	WM_RBUTTONDOWN   = 0x0204
 	WM_RBUTTONUP     = 0x0205
 	WM_MOUSEMOVE     = 0x0200
+	WM_MOUSELEAVE    = 0x02A3
 	WM_SETCURSOR     = 0x0020
 	WM_CONTEXTMENU   = 0x007B
 	WM_ERASEBKGND    = 0x0014
+	WM_PRINT         = 0x0317
+	WM_PRINTCLIENT   = 0x0318
 	WM_SETFONT       = 0x0030
 	WM_SIZE          = 0x0005
 	WM_GETMINMAXINFO = 0x0024
 	WM_USER          = 0x0400
 	WM_APP           = 0x8000
 	WM_SETREDRAW     = 0x000B
+
+	// 窗口类样式
+	CS_DBLCLKS = 0x0008
+
+	// BitBlt
+	SRCCOPY = 0x00CC0020
 
 	// 鼠标光标
 	IDC_ARROW = 32512
@@ -186,6 +207,8 @@ const (
 	LVM_GETITEMSTATE             = LVM_FIRST + 44
 	LVM_GETNEXTITEM              = LVM_FIRST + 12
 	LVM_GETSELECTEDCOUNT         = LVM_FIRST + 50
+	LVM_SETITEMSTATE             = LVM_FIRST + 43
+	LVM_ENSUREVISIBLE            = LVM_FIRST + 19
 
 	// 列表扩展样式
 	LVS_EX_FULLROWSELECT  = 0x00000020
