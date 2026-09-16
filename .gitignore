@@ -1,0 +1,37 @@
+# ---- 构建产物 ----
+host-scanner.exe
+*.exe
+*.dll
+*.so
+*.dylib
+build/
+dist/
+
+# ---- Go ----
+*.test
+*.out
+/vendor/
+go.work
+go.work.sum
+
+# ---- 运行期生成（可能含目标网段等本机信息）----
+*.log
+*.tmp
+config.json
+token.cache
+result.csv
+scan-result.*
+
+# ---- 抓包 / 调试数据（含真实地址与报文，禁止入库）----
+*.har
+*.pcap
+*.pcapng
+
+# ---- 编辑器与系统 ----
+.vscode/
+.idea/
+*.swp
+*.swo
+.DS_Store
+Thumbs.db
+desktop.ini
