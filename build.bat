@@ -4,7 +4,7 @@ cd /d "%~dp0"
 echo 正在编译 host-scanner（Win32 原生窗口版，无控制台窗口）...
 go build -trimpath -ldflags="-s -w -H windowsgui" -o host-scanner.exe .
 if %errorlevel% neq 0 (
-    echo 编译失败，请确认已安装 Go (https://go.dev/dl/) 并加入 PATH。
+    echo 编译失败，请确认已安装 Go ^(https://go.dev/dl/^) 并加入 PATH。
     exit /b 1
 )
 echo.
